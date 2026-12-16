@@ -11,15 +11,13 @@ import os
 import sys
 import time
 import json
-import random
-import shutil
 import socket
 import hashlib
+import logging
+import secrets
 import ipaddress
 import threading
-import subprocess
-import urllib.request
-import urllib.error
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from qgis.PyQt.QtCore import (
@@ -33,6 +31,8 @@ from qgis.PyQt.QtWidgets import (
     QLineEdit, QLabel, QComboBox, QSpinBox, QTabWidget, QDialog,
     QMessageBox, QSizePolicy, QCheckBox
 )
+
+LOGGER = logging.getLogger("qgis_live_cast_control")
 
 # --- QT5 (QGIS 3) & QT6 (QGIS 4) COMPATIBILITY ---
 try:
@@ -52,6 +52,10 @@ def _event_pos(event):
     if hasattr(event, "position"):
         return event.position().toPoint()
     return event.pos()
+
+
+def _generate_pin():
+    return str(secrets.randbelow(9000) + 1000)
 
 
 ALIGN_CENTER = _qt_enum(Qt, "AlignmentFlag", "AlignCenter")
@@ -95,8 +99,8 @@ def get_all_local_ips():
         primary = s.getsockname()[0]
         if primary and not primary.startswith("127."):
             ips.append(primary)
-    except OSError:
-        pass
+    except OSError as exc:
+        LOGGER.debug("Primary IP probe failed: %s", exc)
     finally:
         s.close()
 
@@ -106,8 +110,8 @@ def get_all_local_ips():
             ip = info[4][0]
             if ip and not ip.startswith("127.") and ip not in ips:
                 ips.append(ip)
-    except OSError:
-        pass
+    except OSError as exc:
+        LOGGER.debug("Hostname IP lookup failed: %s", exc)
 
     if not ips:
         ips.append("127.0.0.1")
@@ -175,6 +179,10 @@ class CrossPlatformInputController:
     """Zero-dependency native mouse injector for Windows, macOS, and Linux X11."""
 
     def __init__(self):
+        self._cg = None
+        self._cf = None
+        self._x11 = None
+        self._xtst = None
         self.backend = self._detect_backend()
 
     def _detect_backend(self):
@@ -183,24 +191,20 @@ class CrossPlatformInputController:
         if sys.platform == "darwin":
             try:
                 import ctypes
-                cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
-                cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-                self._cg = cg
-                self._cf = cf
+                self._cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+                self._cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
                 return "macos_cg"
-            except Exception:
+            except OSError as exc:
+                LOGGER.debug("macOS CoreGraphics backend unavailable: %s", exc)
                 return None
         if sys.platform.startswith("linux"):
-            if shutil.which("xdotool"):
-                return "linux_xdotool"
             try:
                 import ctypes
-                x11 = ctypes.CDLL("libX11.so.6")
-                xtst = ctypes.CDLL("libXtst.so.6")
-                self._x11 = x11
-                self._xtst = xtst
+                self._x11 = ctypes.CDLL("libX11.so.6")
+                self._xtst = ctypes.CDLL("libXtst.so.6")
                 return "linux_xtest"
-            except Exception:
+            except OSError as exc:
+                LOGGER.debug("Linux XTest backend unavailable: %s", exc)
                 return None
         return None
 
@@ -214,12 +218,10 @@ class CrossPlatformInputController:
                 self._inject_win(lx * dpr, ly * dpr, action, delta)
             elif self.backend == "macos_cg":
                 self._inject_macos(lx, ly, action, delta)
-            elif self.backend == "linux_xdotool":
-                self._inject_xdotool(lx * dpr, ly * dpr, action, delta)
             elif self.backend == "linux_xtest":
                 self._inject_xtest(lx * dpr, ly * dpr, action, delta)
-        except Exception:
-            pass
+        except (OSError, ValueError, RuntimeError) as exc:
+            LOGGER.debug("Remote input injection failed: %s", exc)
 
     def _inject_win(self, px, py, action, delta):
         import ctypes
@@ -273,22 +275,6 @@ class CrossPlatformInputController:
             if ev:
                 cg.CGEventPost(0, ev)
                 cf.CFRelease(ev)
-
-    def _inject_xdotool(self, px, py, action, delta):
-        ix, iy = str(int(px)), str(int(py))
-        cmd = ["xdotool", "mousemove", ix, iy]
-        if action == "left_down":
-            cmd += ["mousedown", "1"]
-        elif action == "left_up":
-            cmd += ["mouseup", "1"]
-        elif action == "right_down":
-            cmd += ["mousedown", "3"]
-        elif action == "right_up":
-            cmd += ["mouseup", "3"]
-        elif action == "wheel" and delta != 0:
-            btn = "4" if delta > 0 else "5"
-            cmd += ["click", btn]
-        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def _inject_xtest(self, px, py, action, delta):
         import ctypes
@@ -546,7 +532,7 @@ class PopoutViewerDialog(QDialog):
 
 
 class MagnifierDialog(QDialog):
-    def __init__(self, url, pin="", parent=None):
+    def __init__(self, host, port, pin="", parent=None):
         super().__init__(parent)
         self._update_title(2.0)
         self.resize(420, 280)
@@ -557,7 +543,7 @@ class MagnifierDialog(QDialog):
         self.canvas.zoom_changed.connect(self._update_title)
         layout.addWidget(self.canvas)
 
-        self.client_thread = StreamClientThread(url, pin=pin, auto_reconnect=True)
+        self.client_thread = StreamClientThread(host, port, "/zoom", pin=pin, auto_reconnect=True)
         self.client_thread.frame_received.connect(self.canvas.set_image)
         self.client_thread.disconnected.connect(self.canvas.set_placeholder)
         self.client_thread.start()
@@ -833,20 +819,23 @@ class LabHTTPServer(ThreadingHTTPServer):
 
 
 class MJPEGHandler(BaseHTTPRequestHandler):
+    def _send_empty(self, status):
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _authorize(self):
         client_ip = self.client_address[0]
         pin = self.headers.get("X-Cast-Pin", "")
         status = self.server.capture_manager.check_request_auth(client_ip, pin)
         if status != 200:
-            self.send_response(status)
-            self.end_headers()
+            self._send_empty(status)
             return False
         return True
 
     def do_GET(self):
         if self.path not in ("/stream", "/zoom"):
-            self.send_response(404)
-            self.end_headers()
+            self._send_empty(404)
             return
 
         if not self._authorize():
@@ -858,8 +847,7 @@ class MJPEGHandler(BaseHTTPRequestHandler):
         interval = self.server.frame_interval
 
         if not mgr.register_viewer(is_zoom):
-            self.send_response(503)
-            self.end_headers()
+            self._send_empty(503)
             return
 
         self.send_response(200)
@@ -887,15 +875,14 @@ class MJPEGHandler(BaseHTTPRequestHandler):
                     last_sent_ts = now
 
                 stop_evt.wait(interval)
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            LOGGER.debug("Stream client disconnected: %s", exc)
         finally:
             mgr.unregister_viewer(is_zoom)
 
     def do_POST(self):
         if self.path != "/control":
-            self.send_response(404)
-            self.end_headers()
+            self._send_empty(404)
             return
 
         if not self._authorize():
@@ -903,17 +890,16 @@ class MJPEGHandler(BaseHTTPRequestHandler):
 
         length = int(self.headers.get("Content-Length", 0))
         if length <= 0 or length > 1024:
-            self.send_response(400)
-            self.end_headers()
+            self._send_empty(400)
             return
 
         try:
             data = json.loads(self.rfile.read(length).decode("utf-8"))
             status = self.server.capture_manager.handle_remote_control(self.client_address[0], data)
-            self.send_response(status)
-        except Exception:
-            self.send_response(400)
-        self.end_headers()
+            self._send_empty(status)
+        except (ValueError, KeyError, UnicodeDecodeError, OSError) as exc:
+            LOGGER.debug("Invalid remote control payload: %s", exc)
+            self._send_empty(400)
 
     def log_message(self, format, *args):
         return
@@ -938,8 +924,8 @@ class HostBroadcasterThread(threading.Thread):
                 for target in targets:
                     try:
                         sock.sendto(payload, (target, DISCOVERY_PORT))
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        LOGGER.debug("UDP discovery broadcast failed for %s: %s", target, exc)
                 self.stop_event.wait(2.0)
         finally:
             sock.close()
@@ -959,8 +945,8 @@ class HostDiscoveryThread(QThread):
             if hasattr(socket, "SO_REUSEPORT"):
                 try:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    LOGGER.debug("SO_REUSEPORT unavailable: %s", exc)
             sock.bind(("", DISCOVERY_PORT))
             sock.settimeout(1.0)
             while self.running:
@@ -973,10 +959,10 @@ class HostDiscoveryThread(QThread):
                         self.host_found.emit(addr[0], port, pin_req)
                 except socket.timeout:
                     continue
-                except (ValueError, OSError):
-                    continue
-        except OSError:
-            pass
+                except (ValueError, OSError) as exc:
+                    LOGGER.debug("Discovery packet ignored: %s", exc)
+        except OSError as exc:
+            LOGGER.debug("Discovery listener bind failed: %s", exc)
         finally:
             sock.close()
 
@@ -985,32 +971,52 @@ class HostDiscoveryThread(QThread):
         self.wait(1500)
 
 
-# --- 7. VIEWER: MJPEG STREAM CLIENT (WITH PIN & AUTO-RECONNECT) ---
+# --- 7. VIEWER: MJPEG STREAM CLIENT (HTTP-ONLY WITH PIN & AUTO-RECONNECT) ---
 class StreamClientThread(QThread):
     frame_received = pyqtSignal(QImage)
     status_changed = pyqtSignal(str)
     disconnected = pyqtSignal(str)
 
-    def __init__(self, url, pin="", auto_reconnect=True):
+    def __init__(self, host, port, path="/stream", pin="", auto_reconnect=True):
         super().__init__()
-        self.url = url
+        self.host = host
+        self.port = int(port)
+        self.path = path
         self.pin = pin
         self.auto_reconnect = auto_reconnect
         self.running = True
-        self._response = None
+        self._conn = None
 
     def run(self):
         while self.running:
+            conn = None
             try:
                 self.status_changed.emit("Connecting...")
-                req = urllib.request.Request(self.url)
-                if self.pin:
-                    req.add_header("X-Cast-Pin", self.pin)
-                self._response = urllib.request.urlopen(req, timeout=3)
+                conn = http.client.HTTPConnection(self.host, self.port, timeout=3)
+                self._conn = conn
+                headers = {"X-Cast-Pin": self.pin} if self.pin else {}
+                conn.request("GET", self.path, headers=headers)
+                resp = conn.getresponse()
+
+                if resp.status == 401:
+                    self.disconnected.emit("Authentication failed: Invalid Session PIN (401).")
+                    return
+                if resp.status == 403:
+                    self.disconnected.emit("Access denied: LAN-only restriction (403).")
+                    return
+                if resp.status == 503:
+                    self.disconnected.emit("Broadcast full: Max viewers reached (503).")
+                    return
+                if resp.status != 200:
+                    if not self.auto_reconnect:
+                        self.disconnected.emit(f"HTTP Error {resp.status}")
+                        return
+                    raise OSError(f"HTTP Error {resp.status}")
+
                 self.status_changed.emit("Live stream active (Double-click to expand)")
                 buf = b""
                 while self.running:
-                    chunk = self._response.read(8192)
+                    chunk = resp.read1(8192) if hasattr(resp, "read1") else resp.read(8192)
                     if not chunk:
                         break
                     buf += chunk
@@ -1032,27 +1038,20 @@ class StreamClientThread(QThread):
                         img = QImage.fromData(jpg, "JPG")
                         if not img.isNull():
                             self.frame_received.emit(img)
-            except urllib.error.HTTPError as http_err:
-                if not self.running:
-                    return
-                if http_err.code == 401:
-                    self.disconnected.emit("Authentication failed: Invalid Session PIN (401).")
-                    return
-                if http_err.code == 403:
-                    self.disconnected.emit("Access denied: LAN-only restriction (403).")
-                    return
-                if http_err.code == 503:
-                    self.disconnected.emit("Broadcast full: Max viewers reached (503).")
-                    return
-                if not self.auto_reconnect:
-                    self.disconnected.emit(f"HTTP Error {http_err.code}")
-                    return
-            except Exception as exc:
+            except (http.client.HTTPException, OSError) as exc:
                 if not self.running:
                     return
                 if not self.auto_reconnect:
                     self.disconnected.emit(f"Disconnected: {exc}")
                     return
+                LOGGER.debug("Stream connection interrupted: %s", exc)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError as exc:
+                        LOGGER.debug("Error closing HTTP connection: %s", exc)
+                self._conn = None
 
             if not self.running:
                 return
@@ -1064,11 +1063,12 @@ class StreamClientThread(QThread):
 
     def stop(self):
         self.running = False
-        if self._response:
+        if self._conn is not None:
             try:
-                self._response.close()
-            except Exception:
-                pass
+                self._conn.close()
+            except OSError as exc:
+                LOGGER.debug("Error stopping stream client: %s", exc)
+            self._conn = None
         self.wait(2000)
 
 
@@ -1223,11 +1223,11 @@ class LiveScreenDockWidget(QDockWidget):
         self.pin_host = QLineEdit()
         self.pin_host.setMaxLength(8)
         self.pin_host.setFixedWidth(62)
-        self.pin_host.setText(f"{random.randint(1000, 9999)}")
+        self.pin_host.setText(_generate_pin())
 
         self.btn_new_pin = QPushButton("New")
         self.btn_new_pin.setFixedWidth(44)
-        self.btn_new_pin.clicked.connect(lambda: self.pin_host.setText(f"{random.randint(1000, 9999)}"))
+        self.btn_new_pin.clicked.connect(lambda: self.pin_host.setText(_generate_pin()))
 
         self.chk_lan_only = QCheckBox("LAN Only")
         self.chk_lan_only.setChecked(True)
@@ -1251,7 +1251,7 @@ class LiveScreenDockWidget(QDockWidget):
         self.chk_remote_allow.setChecked(False)
         self.chk_remote_allow.setEnabled(ctrl_available)
         if not ctrl_available:
-            self.chk_remote_allow.setToolTip("Remote input backend unavailable (install xdotool on Linux X11)")
+            self.chk_remote_allow.setToolTip("Remote input backend unavailable (requires X11 libXtst on Linux)")
         self.chk_remote_allow.toggled.connect(self._on_remote_allow_toggled)
 
         self.btn_revoke_ctrl = QPushButton("Revoke")
@@ -1364,18 +1364,25 @@ class LiveScreenDockWidget(QDockWidget):
         pin = self.pin_viewer.text().strip()
         if not ip:
             return
-        url = f"http://{ip}:{port}/control"
         body = json.dumps(payload).encode("utf-8")
 
         def _post():
+            conn = None
             try:
                 headers = {"Content-Type": "application/json"}
                 if pin:
                     headers["X-Cast-Pin"] = pin
-                req = urllib.request.Request(url, data=body, headers=headers)
-                urllib.request.urlopen(req, timeout=1)
-            except Exception:
-                pass
+                conn = http.client.HTTPConnection(ip, port, timeout=1)
+                conn.request("POST", "/control", body=body, headers=headers)
+                conn.getresponse().read()
+            except (http.client.HTTPException, OSError) as exc:
+                LOGGER.debug("Remote input POST failed: %s", exc)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError as exc:
+                        LOGGER.debug("Error closing control HTTP connection: %s", exc)
 
         threading.Thread(target=_post, daemon=True).start()
 
@@ -1418,13 +1425,13 @@ class LiveScreenDockWidget(QDockWidget):
             pin_note = " (PIN required)" if pin_req else ""
             self.lbl_viewer_status.setText(f"Host discovered: {ip}:{port}{pin_note}")
 
-    def _bind_server_auto_port(self, preferred_port, fps):
+    def _bind_server_auto_port(self, bind_ip, preferred_port, fps):
         candidates = [preferred_port] + [p for p in FALLBACK_PORTS if p != preferred_port]
         last_err = None
         for p in candidates:
             try:
                 srv = LabHTTPServer(
-                    ("0.0.0.0", p), MJPEGHandler,
+                    (bind_ip, p), MJPEGHandler,
                     self.capture_manager, self.stop_event, fps
                 )
                 return srv, p
@@ -1442,6 +1449,7 @@ class LiveScreenDockWidget(QDockWidget):
                 QMessageBox.warning(self, "No Window", "Please select an application window.")
                 return
 
+            bind_ip = self.combo_host_ip.currentText().strip() or "127.0.0.1"
             preferred_port = self.port_host.value()
             fps = self.spin_fps.value()
             self.capture_manager.mode = mode
@@ -1456,7 +1464,7 @@ class LiveScreenDockWidget(QDockWidget):
 
             try:
                 self.stop_event = threading.Event()
-                self.server, actual_port = self._bind_server_auto_port(preferred_port, fps)
+                self.server, actual_port = self._bind_server_auto_port(bind_ip, preferred_port, fps)
                 self.port_host.setValue(actual_port)
 
                 threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -1468,6 +1476,7 @@ class LiveScreenDockWidget(QDockWidget):
 
                 self.settings.setValue("qgis_live_cast/port", actual_port)
                 self.btn_host.setText("Stop Broadcast")
+                self.combo_host_ip.setEnabled(False)
                 self.port_host.setEnabled(False)
                 self.spin_fps.setEnabled(False)
                 self.chk_pin.setEnabled(False)
@@ -1476,12 +1485,13 @@ class LiveScreenDockWidget(QDockWidget):
                 self.chk_lan_only.setEnabled(False)
 
                 self._on_viewer_count_changed(0)
-            except Exception as exc:
+            except OSError as exc:
                 self._stop_server_internals()
                 QMessageBox.critical(self, "Server Error", f"Failed to start broadcast:\n{exc}")
         else:
             self._stop_server_internals()
             self.btn_host.setText("Start Broadcast")
+            self.combo_host_ip.setEnabled(True)
             self.port_host.setEnabled(True)
             self.spin_fps.setEnabled(True)
             self.chk_pin.setEnabled(True)
@@ -1500,8 +1510,8 @@ class LiveScreenDockWidget(QDockWidget):
             try:
                 self.server.shutdown()
                 self.server.server_close()
-            except Exception:
-                pass
+            except OSError as exc:
+                LOGGER.debug("Server shutdown error: %s", exc)
             self.server = None
 
     def _save_ip_history(self, ip):
@@ -1531,8 +1541,7 @@ class LiveScreenDockWidget(QDockWidget):
             self.settings.setValue("qgis_live_cast/last_pin", pin)
             self._save_ip_history(ip)
 
-            url = f"http://{ip}:{port}/stream"
-            self.client_thread = StreamClientThread(url, pin=pin, auto_reconnect=True)
+            self.client_thread = StreamClientThread(ip, port, "/stream", pin=pin, auto_reconnect=True)
             self.client_thread.frame_received.connect(self._on_frame)
             self.client_thread.status_changed.connect(self.lbl_viewer_status.setText)
             self.client_thread.disconnected.connect(self._on_disconnected)
@@ -1581,8 +1590,7 @@ class LiveScreenDockWidget(QDockWidget):
             return
         if self.magnifier_dialog is not None:
             self.magnifier_dialog.close()
-        url = f"http://{ip}:{port}/zoom"
-        self.magnifier_dialog = MagnifierDialog(url, pin=pin, parent=self.main_window)
+        self.magnifier_dialog = MagnifierDialog(ip, port, pin=pin, parent=self.main_window)
         self.magnifier_dialog.show()
         self.magnifier_dialog.raise_()
 
