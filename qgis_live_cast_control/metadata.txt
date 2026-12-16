@@ -1,0 +1,17 @@
+[general]
+name=QGIS Live Cast & Control
+qgisMinimumVersion=3.16
+qgisMaximumVersion=4.99
+description=Low-latency LAN screen broadcaster, viewer, cursor magnifier, and permission-based remote control inside QGIS (3 & 4). Developed with AI-assisted programming by Google Gemini.
+about=Developed for mutual screen monitoring and control between instructors and trainees in the same physical classroom during QGIS training. QGIS Live Cast & Control enables instructors and participants to broadcast their screen, QGIS window, or a custom screen region over a local network directly into a dockable QGIS panel. Features session PIN security, LAN-only IP filtering, automatic host discovery, frame deduplication, a cursor-centered magnifier, and optional permission-based remote mouse control across Windows, Linux, and macOS. (QGIS 3 & 4).
+version=1.0.0
+author=deboyy
+email=yilmazy@iuc.edu.tr
+tracker=https://github.com/deboyy/qgis-live-cast-control/issues
+repository=https://github.com/deboyy/qgis-live-cast-control
+homepage=https://github.com/deboyy/qgis-live-cast-control
+category=Plugins
+tags=screen share,broadcast,classroom,lab,remote control,stream,teaching
+icon=icon.svg
+experimental=False
+deprecated=False
