@@ -9,8 +9,10 @@ with AI-assisted programming support from Google Gemini.
 
 import os
 import sys
+import hmac
 import time
 import json
+import ctypes
 import socket
 import hashlib
 import logging
@@ -82,6 +84,7 @@ FALLBACK_PORTS = [8080, 8081, 8082, 8085, 8765]
 DISCOVERY_PORT = 8766
 DISCOVERY_PREFIX = b"QGIS_LIVE_CAST:"
 MAX_VIEWERS = 60
+ALLOWED_ACTIONS = ("move", "left_down", "left_up", "right_down", "right_up", "wheel")
 
 QUALITY_PRESETS = {
     "low": ("Low Bandwidth (1024px, Q50)", 1024, 50),
@@ -138,7 +141,6 @@ def is_private_lan_ip(ip_str):
 def list_open_windows():
     if sys.platform != "win32":
         return []
-    import ctypes
     user32 = ctypes.windll.user32
     windows = []
 
@@ -161,7 +163,6 @@ def list_open_windows():
 def get_window_logical_rect(hwnd, dpr):
     if sys.platform != "win32" or not hwnd:
         return None
-    import ctypes
     from ctypes import wintypes
     rect = wintypes.RECT()
     if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
@@ -179,6 +180,7 @@ class CrossPlatformInputController:
     """Zero-dependency native mouse injector for Windows, macOS, and Linux X11."""
 
     def __init__(self):
+        self._lock = threading.Lock()
         self._cg = None
         self._cf = None
         self._x11 = None
@@ -190,7 +192,6 @@ class CrossPlatformInputController:
             return "win32"
         if sys.platform == "darwin":
             try:
-                import ctypes
                 self._cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
                 self._cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
                 return "macos_cg"
@@ -198,14 +199,15 @@ class CrossPlatformInputController:
                 LOGGER.debug("macOS CoreGraphics backend unavailable: %s", exc)
                 return None
         if sys.platform.startswith("linux"):
-            try:
-                import ctypes
-                self._x11 = ctypes.CDLL("libX11.so.6")
-                self._xtst = ctypes.CDLL("libXtst.so.6")
-                return "linux_xtest"
-            except OSError as exc:
-                LOGGER.debug("Linux XTest backend unavailable: %s", exc)
-                return None
+            for x11_name in ("libX11.so.6", "libX11.so"):
+                for xtst_name in ("libXtst.so.6", "libXtst.so"):
+                    try:
+                        self._x11 = ctypes.CDLL(x11_name)
+                        self._xtst = ctypes.CDLL(xtst_name)
+                        return "linux_xtest"
+                    except OSError as exc:
+                        LOGGER.debug("Linux XTest (%s / %s) unavailable: %s", x11_name, xtst_name, exc)
+            return None
         return None
 
     @property
@@ -213,19 +215,23 @@ class CrossPlatformInputController:
         return self.backend is not None
 
     def inject(self, lx, ly, dpr, action, delta=0):
-        try:
-            if self.backend == "win32":
-                self._inject_win(lx * dpr, ly * dpr, action, delta)
-            elif self.backend == "macos_cg":
-                self._inject_macos(lx, ly, action, delta)
-            elif self.backend == "linux_xtest":
-                self._inject_xtest(lx * dpr, ly * dpr, action, delta)
-        except (OSError, ValueError, RuntimeError) as exc:
-            LOGGER.debug("Remote input injection failed: %s", exc)
+        with self._lock:
+            try:
+                if self.backend == "win32":
+                    self._inject_win(lx * dpr, ly * dpr, action, delta)
+                elif self.backend == "macos_cg":
+                    self._inject_macos(lx, ly, action, delta)
+                elif self.backend == "linux_xtest":
+                    self._inject_xtest(lx * dpr, ly * dpr, action, delta)
+            except (OSError, ValueError, RuntimeError, ctypes.ArgumentError) as exc:
+                LOGGER.debug("Remote input injection failed: %s", exc)
 
     def _inject_win(self, px, py, action, delta):
-        import ctypes
         user32 = ctypes.windll.user32
+        user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+        user32.mouse_event.argtypes = [
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_size_t
+        ]
         user32.SetCursorPos(int(px), int(py))
         if action == "left_down":
             user32.mouse_event(0x0002, 0, 0, 0, 0)
@@ -236,11 +242,9 @@ class CrossPlatformInputController:
         elif action == "right_up":
             user32.mouse_event(0x0010, 0, 0, 0, 0)
         elif action == "wheel":
-            user32.mouse_event(0x0800, 0, 0, int(delta), 0)
+            user32.mouse_event(0x0800, 0, 0, ctypes.c_uint32(int(delta) & 0xFFFFFFFF).value, 0)
 
     def _inject_macos(self, lx, ly, action, delta):
-        import ctypes
-
         class CGPoint(ctypes.Structure):
             _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
 
@@ -254,7 +258,9 @@ class CrossPlatformInputController:
         pt = CGPoint(float(lx), float(ly))
         if action == "wheel":
             cg.CGEventCreateScrollWheelEvent.restype = ctypes.c_void_p
-            cg.CGEventCreateScrollWheelEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32]
+            cg.CGEventCreateScrollWheelEvent.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32
+            ]
             step = 1 if delta > 0 else (-1 if delta < 0 else 0)
             ev = cg.CGEventCreateScrollWheelEvent(None, 0, 1, step * 3)
             if ev:
@@ -277,15 +283,18 @@ class CrossPlatformInputController:
                 cf.CFRelease(ev)
 
     def _inject_xtest(self, px, py, action, delta):
-        import ctypes
         x11 = self._x11
         xtst = self._xtst
         x11.XOpenDisplay.restype = ctypes.c_void_p
         x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
         x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
         x11.XFlush.argtypes = [ctypes.c_void_p]
-        xtst.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
-        xtst.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+        xtst.XTestFakeMotionEvent.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong
+        ]
+        xtst.XTestFakeButtonEvent.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong
+        ]
 
         dpy = x11.XOpenDisplay(None)
         if not dpy:
@@ -592,6 +601,7 @@ class ScreenCaptureManager:
 
         self.approved_control_ips = set()
         self.pending_control_ips = set()
+        self.rejected_control_ips = set()
         self._control_rate = {}
 
         self.quality = 70
@@ -607,6 +617,7 @@ class ScreenCaptureManager:
             self.allow_remote_control = allow_control
             self.approved_control_ips.clear()
             self.pending_control_ips.clear()
+            self.rejected_control_ips.clear()
             self._control_rate.clear()
             self._last_frame_hash = None
 
@@ -614,22 +625,27 @@ class ScreenCaptureManager:
         with self.lock:
             self.approved_control_ips.clear()
             self.pending_control_ips.clear()
+            self.rejected_control_ips.clear()
+            self._control_rate.clear()
 
     def approve_control_ip(self, ip):
         with self.lock:
             self.pending_control_ips.discard(ip)
+            self.rejected_control_ips.discard(ip)
             self.approved_control_ips.add(ip)
 
     def reject_control_ip(self, ip):
         with self.lock:
             self.pending_control_ips.discard(ip)
             self.approved_control_ips.discard(ip)
+            self.rejected_control_ips.add(ip)
 
     def check_request_auth(self, client_ip, provided_pin):
         if self.lan_only and not is_private_lan_ip(client_ip):
             return 403
         if self.pin_required and self.session_pin:
-            if (provided_pin or "").strip() != self.session_pin:
+            candidate = (provided_pin or "").strip()
+            if not hmac.compare_digest(candidate, self.session_pin):
                 return 401
         return 200
 
@@ -687,36 +703,58 @@ class ScreenCaptureManager:
     def handle_remote_control(self, client_ip, payload):
         if not self.allow_remote_control or not self.input_ctrl.is_available:
             return 403
+        if not isinstance(payload, dict):
+            return 400
+
+        action = payload.get("action", "")
+        if action not in ALLOWED_ACTIONS:
+            return 400
 
         should_prompt = False
+        approved = False
+        rect = QRect()
+        dpr = 1.0
+
         with self.lock:
+            if client_ip in self.rejected_control_ips:
+                return 403
             if client_ip not in self.approved_control_ips:
                 if client_ip not in self.pending_control_ips:
                     self.pending_control_ips.add(client_ip)
                     should_prompt = True
-                return 403
-
-            now = time.monotonic()
-            win_start, cnt = self._control_rate.get(client_ip, (now, 0))
-            if now - win_start >= 1.0:
-                self._control_rate[client_ip] = (now, 1)
             else:
-                if cnt >= 35:
-                    return 429
-                self._control_rate[client_ip] = (win_start, cnt + 1)
+                approved = True
+                # Never rate-limit release events so mouse buttons do not stick down
+                if action not in ("left_up", "right_up"):
+                    now = time.monotonic()
+                    win_start, cnt = self._control_rate.get(client_ip, (now, 0))
+                    if now - win_start >= 1.0:
+                        self._control_rate[client_ip] = (now, 1)
+                    else:
+                        if cnt >= 60:
+                            return 429
+                        self._control_rate[client_ip] = (win_start, cnt + 1)
+                rect = QRect(self.last_capture_rect)
+                dpr = self.last_dpr
 
         if should_prompt:
             self.signals.control_requested.emit(client_ip)
             return 403
+        if not approved:
+            return 403
 
-        rect = self.last_capture_rect
         if rect.isEmpty():
             return 400
-        nx = max(0.0, min(1.0, float(payload.get("nx", 0.5))))
-        ny = max(0.0, min(1.0, float(payload.get("ny", 0.5))))
+        try:
+            nx = max(0.0, min(1.0, float(payload.get("nx", 0.5))))
+            ny = max(0.0, min(1.0, float(payload.get("ny", 0.5))))
+            delta = int(payload.get("delta", 0))
+        except (TypeError, ValueError):
+            return 400
+
         lx = rect.x() + nx * rect.width()
         ly = rect.y() + ny * rect.height()
-        self.input_ctrl.inject(lx, ly, self.last_dpr, payload.get("action", ""), payload.get("delta", 0))
+        self.input_ctrl.inject(lx, ly, dpr, action, delta)
         return 200
 
     def capture(self):
@@ -725,41 +763,54 @@ class ScreenCaptureManager:
         cursor_pos = global_pos
         screen = QGuiApplication.primaryScreen()
         screen_dpr = screen.devicePixelRatio() if screen else 1.0
+        capture_rect = QRect()
+        capture_dpr = screen_dpr or 1.0
 
         if self.mode == "qgis":
             qgis_screen = self._get_window_screen()
             fg = self.main_window.frameGeometry()
             if qgis_screen:
                 sg = qgis_screen.geometry()
+                capture_dpr = qgis_screen.devicePixelRatio() or capture_dpr
                 pixmap = qgis_screen.grabWindow(0, fg.x() - sg.x(), fg.y() - sg.y(), fg.width(), fg.height())
                 cursor_pos = global_pos - fg.topLeft()
-                self.last_capture_rect = fg
+                capture_rect = fg
         elif self.mode == "region" and screen and self.region_rect:
             r = self.region_rect
+            reg_screen = QGuiApplication.screenAt(r.center()) or screen
+            capture_dpr = reg_screen.devicePixelRatio() or capture_dpr
             pixmap = screen.grabWindow(0, r.x(), r.y(), r.width(), r.height())
             cursor_pos = global_pos - r.topLeft()
-            self.last_capture_rect = r
+            capture_rect = r
         elif self.mode == "window" and screen and self.target_hwnd:
             pixmap = screen.grabWindow(self.target_hwnd)
             wrect = get_window_logical_rect(self.target_hwnd, screen_dpr)
             if wrect is not None:
                 cursor_pos = global_pos - wrect.topLeft()
-                self.last_capture_rect = wrect
+                capture_rect = wrect
         elif self.mode == "screen" and screen:
             pixmap = screen.grabWindow(0)
             sg = screen.geometry()
             cursor_pos = global_pos - sg.topLeft()
-            self.last_capture_rect = sg
+            capture_rect = sg
 
         if pixmap is None or pixmap.isNull():
             pixmap = self.main_window.grab()
             cursor_pos = self.main_window.mapFromGlobal(global_pos)
-            self.last_capture_rect = self.main_window.frameGeometry()
+            capture_rect = self.main_window.frameGeometry()
 
         if pixmap.isNull():
             return
 
-        self.last_dpr = pixmap.devicePixelRatio() or screen_dpr or 1.0
+        effective_dpr = pixmap.devicePixelRatio() or capture_dpr or 1.0
+        if abs(effective_dpr - 1.0) < 0.01 and capture_rect.width() > 0:
+            ratio = pixmap.width() / float(capture_rect.width())
+            if ratio > 1.05:
+                effective_dpr = ratio
+
+        with self.lock:
+            self.last_capture_rect = capture_rect
+            self.last_dpr = effective_dpr
 
         if self.show_cursor:
             self._draw_cursor_marker(pixmap, cursor_pos)
@@ -783,11 +834,11 @@ class ScreenCaptureManager:
 
         zoom_bytes = None
         if self.zoom_clients > 0:
-            dpr = self.last_dpr
-            cw = int(self.zoom_w * dpr)
-            ch = int(self.zoom_h * dpr)
-            cx = int(cursor_pos.x() * dpr)
-            cy = int(cursor_pos.y() * dpr)
+            zoom_dpr = pixmap.devicePixelRatio() or screen_dpr or 1.0
+            cw = int(self.zoom_w * zoom_dpr)
+            ch = int(self.zoom_h * zoom_dpr)
+            cx = int(cursor_pos.x() * zoom_dpr)
+            cy = int(cursor_pos.y() * zoom_dpr)
 
             zoom_pix = QPixmap(cw, ch)
             zoom_pix.fill(QColor("#1e1e1e"))
@@ -888,12 +939,11 @@ class MJPEGHandler(BaseHTTPRequestHandler):
         if not self._authorize():
             return
 
-        length = int(self.headers.get("Content-Length", 0))
-        if length <= 0 or length > 1024:
-            self._send_empty(400)
-            return
-
         try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 1024:
+                self._send_empty(400)
+                return
             data = json.loads(self.rfile.read(length).decode("utf-8"))
             status = self.server.capture_manager.handle_remote_control(self.client_address[0], data)
             self._send_empty(status)
@@ -1074,6 +1124,8 @@ class StreamClientThread(QThread):
 
 # --- 8. MAIN DOCK WIDGET ---
 class LiveScreenDockWidget(QDockWidget):
+    remote_status = pyqtSignal(str)
+
     def __init__(self, main_window):
         super().__init__("QGIS Live Cast & Control", main_window)
         self.main_window = main_window
@@ -1084,6 +1136,8 @@ class LiveScreenDockWidget(QDockWidget):
         self.capture_manager = ScreenCaptureManager(main_window)
         self.capture_manager.signals.control_requested.connect(self._on_control_requested)
         self.capture_manager.signals.viewer_count_changed.connect(self._on_viewer_count_changed)
+        self.remote_status.connect(self._on_remote_status)
+        self._last_remote_state = None
 
         self.server = None
         self.stop_event = None
@@ -1351,12 +1405,18 @@ class LiveScreenDockWidget(QDockWidget):
         self.lbl_host_info.setText(f"Copied to clipboard:\n{text}")
 
     def _on_remote_toggled(self, checked):
+        self._last_remote_state = None
         self.video_canvas.control_enabled = checked
         if self.popout_dialog:
             self.popout_dialog.canvas.control_enabled = checked
             self.popout_dialog.canvas.update()
         self.btn_remote.setText("Remote Control: ON" if checked else "Remote Control: OFF")
         self.video_canvas.update()
+
+    def _on_remote_status(self, message):
+        if message != self._last_remote_state:
+            self._last_remote_state = message
+            self.lbl_viewer_status.setText(message)
 
     def _send_remote_input(self, payload):
         ip = self.ip_combo.currentText().strip()
@@ -1374,7 +1434,16 @@ class LiveScreenDockWidget(QDockWidget):
                     headers["X-Cast-Pin"] = pin
                 conn = http.client.HTTPConnection(ip, port, timeout=1)
                 conn.request("POST", "/control", body=body, headers=headers)
-                conn.getresponse().read()
+                resp = conn.getresponse()
+                resp.read()
+                if resp.status == 200:
+                    self.remote_status.emit("Remote control active")
+                elif resp.status == 401:
+                    self.remote_status.emit("Remote control failed: Invalid PIN (401)")
+                elif resp.status == 403:
+                    self.remote_status.emit("Remote control waiting for approval / disabled (403)")
+                elif resp.status == 429:
+                    self.remote_status.emit("Remote control throttled (429)")
             except (http.client.HTTPException, OSError) as exc:
                 LOGGER.debug("Remote input POST failed: %s", exc)
             finally:
@@ -1541,6 +1610,7 @@ class LiveScreenDockWidget(QDockWidget):
             self.settings.setValue("qgis_live_cast/last_pin", pin)
             self._save_ip_history(ip)
 
+            self._last_remote_state = None
             self.client_thread = StreamClientThread(ip, port, "/stream", pin=pin, auto_reconnect=True)
             self.client_thread.frame_received.connect(self._on_frame)
             self.client_thread.status_changed.connect(self.lbl_viewer_status.setText)
